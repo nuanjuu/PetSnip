@@ -1,0 +1,9 @@
+*.exe
+*.dll
+*.pdb
+*.log
+*.zip
+IconPreview.png
+bin/
+obj/
+.vs/
