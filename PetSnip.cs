@@ -1,5 +1,5 @@
 // 桌宠截图助手 / PetSnip. Windows 11 · .NET Framework 4.8
-// No hooks, synthetic input, clipboard access, screen capture, network or file logging.
+// Only bare Print Screen is remapped. No synthetic input, clipboard access, capture or logging.
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -15,7 +15,7 @@ using System.Windows.Forms;
 [assembly: AssemblyTitle("桌宠截图助手")]
 [assembly: AssemblyProduct("PetSnip")]
 [assembly: AssemblyDescription("使用系统截图工具时暂时收起 Bongo Cat 和小黑桌宠")]
-[assembly: AssemblyVersion("1.0.0.0")]
+[assembly: AssemblyVersion("1.1.1.0")]
 
 namespace PetSnip {
 internal static class Win {
@@ -188,7 +188,126 @@ internal sealed class HideSession {
     }
 }
 
+// Windows can reserve the native screenshot action even after RegisterHotKey succeeds.
+// Keep the Print Screen callback off the UI thread. No other key is queued or stored.
+internal sealed class PrintKey : IDisposable {
+    delegate IntPtr Callback(int code,IntPtr message,IntPtr data);
+    [DllImport("user32.dll")] static extern IntPtr SetWindowsHookExW(int type,Callback cb,IntPtr module,uint tid);
+    [DllImport("user32.dll")] static extern bool UnhookWindowsHookEx(IntPtr hook);
+    [DllImport("user32.dll")] static extern IntPtr CallNextHookEx(IntPtr hook,int code,IntPtr message,IntPtr data);
+    [DllImport("user32.dll")] static extern bool PostMessageW(IntPtr h,int msg,IntPtr w,IntPtr l);
+    [DllImport("user32.dll")] static extern bool PostThreadMessageW(uint tid,int msg,IntPtr w,IntPtr l);
+    [DllImport("user32.dll")] static extern short GetAsyncKeyState(int vk);
+    [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
+    [DllImport("kernel32.dll")] static extern IntPtr GetModuleHandleW(IntPtr name);
+    internal const int Request=0x8000+44;
+    readonly IntPtr target;
+    readonly Thread thread;
+    uint tid;
+    volatile bool enabled;
+    bool held,consumed;
+    internal PrintKey(IntPtr window){
+        target=window;
+        thread=new Thread(Run){IsBackground=true,Name="PetSnip.PrintScreen"};
+    }
+    internal bool Start(){
+        using(var ready=new ManualResetEvent(false)){
+            thread.Start(ready);
+            ready.WaitOne();
+            return enabled;
+        }
+    }
+    void Run(object ready){
+        tid=GetCurrentThreadId();
+        Callback callback=Filter;
+        IntPtr hook=SetWindowsHookExW(13,callback,GetModuleHandleW(IntPtr.Zero),0);
+        enabled=hook!=IntPtr.Zero;
+        ((ManualResetEvent)ready).Set();
+        if(hook==IntPtr.Zero)return;
+        try{ Application.Run(); }
+        finally{ enabled=false; UnhookWindowsHookEx(hook); GC.KeepAlive(callback); }
+    }
+    static bool Modified(){
+        return GetAsyncKeyState(0x10)<0 || GetAsyncKeyState(0x11)<0 || GetAsyncKeyState(0x12)<0 ||
+               GetAsyncKeyState(0x5B)<0 || GetAsyncKeyState(0x5C)<0;
+    }
+    internal bool HandlePrint(bool down,bool modified,Func<bool> post){
+        if(!down){
+            bool swallow=consumed;
+            held=consumed=false;
+            return swallow;
+        }
+        if(!held){
+            held=true;
+            consumed=!modified && post();
+        }
+        return consumed;
+    }
+    bool Queue(){return PostMessageW(target,Request,IntPtr.Zero,IntPtr.Zero);}
+    IntPtr Filter(int code,IntPtr message,IntPtr data){
+        if(code==0 && enabled && Marshal.ReadInt32(data)==0x2C){
+            int msg=message.ToInt32();
+            bool down=msg==0x100 || msg==0x104;
+            if((down || msg==0x101 || msg==0x105) &&
+               HandlePrint(down,down && (msg==0x104 || Modified()),Queue))return new IntPtr(1);
+        }
+        return CallNextHookEx(IntPtr.Zero,code,message,data);
+    }
+    public void Dispose(){
+        enabled=false;
+        if(thread.IsAlive){
+            PostThreadMessageW(tid,0x12,IntPtr.Zero,IntPtr.Zero);
+            thread.Join(500);
+        }
+    }
+}
+
+internal sealed class SnipKeys : NativeWindow, IDisposable {
+    [DllImport("user32.dll",SetLastError=true)] static extern bool RegisterHotKey(IntPtr h,int id,uint mods,uint key);
+    [DllImport("user32.dll")] static extern bool UnregisterHotKey(IntPtr h,int id);
+    const int AltS=1, Print=2, WM_HOTKEY=0x0312;
+    const uint NoRepeat=0x4000, AltShift=0x0005, S=0x53;
+    PrintKey printKey;
+    readonly Action launch;
+    internal int Active {get;private set;}
+    internal SnipKeys(Action callback){
+        launch=callback;
+        CreateHandle(new CreateParams{Parent=new IntPtr(-3),Caption="PetSnip.Shortcuts"});
+    }
+    internal void Enable(bool enable){
+        if(!enable){
+            if((Active&AltS)!=0)UnregisterHotKey(Handle,AltS);
+            if(printKey!=null){printKey.Dispose();printKey=null;}
+            Active=0;
+            return;
+        }
+        if((Active&AltS)==0 && RegisterHotKey(Handle,AltS,NoRepeat|AltShift,S))Active|=AltS;
+        if(printKey==null){
+            printKey=new PrintKey(Handle);
+            if(printKey.Start())Active|=Print;
+        }
+    }
+    internal static bool Matches(int active,int id,long data){
+        uint key=(uint)(data>>16)&0xffff, mods=(uint)data&0xf;
+        return (active&AltS)!=0 && id==AltS && mods==AltShift && key==S;
+    }
+    protected override void WndProc(ref Message m){
+        if(m.Msg==PrintKey.Request){
+            if((Active&Print)!=0)launch();
+            return;
+        }
+        if(m.Msg==WM_HOTKEY){
+            if(Matches(Active,(int)m.WParam.ToInt64(),m.LParam.ToInt64()))launch();
+            return;
+        }
+        base.WndProc(ref m);
+    }
+    public void Dispose(){Enable(false);DestroyHandle();}
+}
+
 internal sealed class Tray : ApplicationContext {
+    readonly SnipKeys keys;
+    readonly ToolStripMenuItem shortcuts=new ToolStripMenuItem{Enabled=false};
     readonly NotifyIcon icon=new NotifyIcon();
     readonly ContextMenuStrip menu=new ContextMenuStrip();
     readonly ToolStripMenuItem header=new ToolStripMenuItem();
@@ -206,19 +325,22 @@ internal sealed class Tray : ApplicationContext {
     long started,nextScan,nextControl;
     int sessions,failed,lastCount,lastMs;
     bool lastSeen;
-    string info="已就绪   Win + Shift + S";
+    string info="已就绪";
 
     internal Tray(){
         status=memory.CreateViewAccessor(0,32);
+        keys=new SnipKeys(PrepareLaunch);
+        keys.Enable(true);
         if(!HideSession.Recover())info="请点「立即恢复桌宠」重试";
         header.Enabled=false;
         menu.Items.Add(header);
+        menu.Items.Add(shortcuts);
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("先收起桌宠，再打开截图工具",null,delegate { PrepareLaunch(); });
         menu.Items.Add("立即恢复桌宠",null,delegate { Restore(); });
         menu.Items.Add(new ToolStripSeparator());
         early.CheckOnClick=true;pause.CheckOnClick=true;
-        pause.CheckedChanged+=delegate {Restore();UpdateIcon();};
+        pause.CheckedChanged+=delegate {keys.Enable(!pause.Checked);Restore();};
         menu.Items.Add(early);menu.Items.Add(pause);
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("退出助手并恢复桌宠",null,delegate {SafeStop();});
@@ -231,7 +353,10 @@ internal sealed class Tray : ApplicationContext {
         UpdateIcon();tick.Start();
     }
     void UpdateIcon(){
-        icon.Text=Program.Title+" · "+(session!=null?"截图中":pause.Checked?"已暂停":"Win + Shift + S");
+        string available="Win+Shift+S"+((keys.Active&1)!=0?" / Alt+Shift+S":"")+((keys.Active&2)!=0?" / PrtSc":"");
+        shortcuts.Text=pause.Checked?"快捷键已暂停":available+
+            (keys.Active==3?"":keys.Active==1?"（PrtSc 注册失败）":keys.Active==2?"（Alt+Shift+S 注册失败）":"（两个新快捷键注册失败）");
+        icon.Text=Program.Title+" · "+(session!=null?"截图中":pause.Checked?"已暂停":available);
         Publish();
     }
     void Publish(){
@@ -239,7 +364,7 @@ internal sealed class Tray : ApplicationContext {
         status.Write(4,sessions);status.Write(8,lastCount);
         status.Write(12,(guard==null?lastSeen:guard.Seen)?1:0);
         status.Write(16,failed);status.Write(20,session==null?0:session.Hidden.Count);
-        status.Write(24,lastMs);status.Write(0,session!=null?1:pause.Checked?2:0);
+        status.Write(24,lastMs);status.Write(28,keys.Active);status.Write(0,session!=null?1:pause.Checked?2:0);
     }
     void StartAvoid(bool prep){
         if(session!=null) return;
@@ -253,8 +378,12 @@ internal sealed class Tray : ApplicationContext {
         UpdateIcon();
     }
     void PrepareLaunch(){
-        if(stopped||session!=null)return;
-        menu.Close();StartAvoid(false);launch=true;
+        if(stopped || launch || Win.Clipping())return;
+        if(session!=null && !prepared && !guard.Seen)return;
+        menu.Close();
+        if(session==null)StartAvoid(false);
+        else {prepared=false;guard=new SnipTimer();started=clock.ElapsedMilliseconds;}
+        launch=true;
     }
     void Restore(){
         launch=false;prepared=false;
@@ -268,7 +397,7 @@ internal sealed class Tray : ApplicationContext {
         if(failed>0 || lastCount==0){
             if(HideSession.Recover())failed=0;
         }
-        info=failed>0?"部分桌宠未恢复，请再试一次":lastCount==0?"已就绪   Win + Shift + S":
+        info=failed>0?"部分桌宠未恢复，请再试一次":lastCount==0?"已就绪":
              lastCount+" 个桌宠窗口已恢复";
         UpdateIcon();
     }
@@ -283,6 +412,7 @@ internal sealed class Tray : ApplicationContext {
         bool mods=false;
         bool chord=!pause.Checked && Win.Combo(out mods);
         if(chord && !pressed){
+            launch=false;
             if(session==null)StartAvoid(false);
             else if(prepared){prepared=false;started=now;}
             else if(guard.Seen && !Win.Clipping()){guard=new SnipTimer();started=now;}
@@ -295,12 +425,13 @@ internal sealed class Tray : ApplicationContext {
             if(!mods || ms>=3500)Restore();
             return;
         }
+        bool open=Win.Clipping();
+        if(open)launch=false;
         if(launch && ms>=320){
             launch=false;
             try {using(var p=Process.Start(new ProcessStartInfo("ms-screenclip:"){UseShellExecute=true})){}}
             catch { Restore(); info="请直接按 Win + Shift + S";return; }
         }
-        bool open=Win.Clipping();
         if(guard.Finished(ms,open)){Restore();return;}
         if(ms>130)session.Maintain();
         Publish();
@@ -313,7 +444,7 @@ internal sealed class Tray : ApplicationContext {
     protected override void Dispose(bool disposing){
         if(disposing){
             tick.Stop();if(session!=null)Restore();
-            tick.Dispose();icon.Visible=false;
+            keys.Dispose();tick.Dispose();icon.Visible=false;
             var pic=icon.Icon;icon.Dispose();if(pic!=null)pic.Dispose();
             menu.Dispose();status.Dispose();memory.Dispose();stop.Dispose();popup.Dispose();
         }
@@ -329,6 +460,20 @@ internal static class Program {
         Console.WriteLine("PASS "+label);
     }
     static int Test(){
+        Check(SnipKeys.Matches(3,1,0x530005) && !SnipKeys.Matches(3,2,0x2C0000),"Alt+Shift+S only via WM_HOTKEY");
+        var print=new PrintKey(IntPtr.Zero);
+        int sent=0;
+        Func<bool> send=delegate {sent++;return true;};
+        Check(print.HandlePrint(true,false,send) && print.HandlePrint(true,false,send)
+            && print.HandlePrint(false,true,send) && sent==1,"Print Screen once per press and consume release");
+        Check(!print.HandlePrint(true,true,send) && !print.HandlePrint(true,false,send)
+            && !print.HandlePrint(false,false,send) && sent==1,"pass modified Print Screen through");
+        Check(!print.HandlePrint(true,false,delegate{return false;}) && !print.HandlePrint(false,false,send)
+            && print.HandlePrint(true,false,send) && print.HandlePrint(false,false,send) && sent==2,"fail open and rearm");
+        Check(!SnipKeys.Matches(3,2,0x2C0001) && !SnipKeys.Matches(3,2,0x2C0008)
+            && !SnipKeys.Matches(3,1,0x530007) && !SnipKeys.Matches(3,1,0x2C0000),"preserve other shortcuts");
+        Check(!SnipKeys.Matches(0,1,0x530005) && !SnipKeys.Matches(0,2,0x2C0000)
+            && SnipKeys.Matches(1,1,0x530005) && !SnipKeys.Matches(2,1,0x530005),"paused and partially available shortcuts");
         var normal=new SnipTimer();
         Check(!normal.Finished(100,false) && !normal.Finished(250,true) &&
             !normal.Finished(440,false) && !normal.Finished(510,true) &&
@@ -381,8 +526,9 @@ internal static class Program {
             if(arg=="--status"){
                 using(var map=MemoryMappedFile.OpenExisting(Prefix+"Status",MemoryMappedFileRights.Read))
                 using(var v=map.CreateViewAccessor(0,32,MemoryMappedFileAccess.Read))
-                    Console.WriteLine("State={0} sessions={1} accepted={2} seenOverlay={3} unconfirmed={4} remaining={5} elapsedMs={6}",
-                        v.ReadInt32(0),v.ReadInt32(4),v.ReadInt32(8),v.ReadInt32(12),v.ReadInt32(16),v.ReadInt32(20),v.ReadInt32(24));
+                    Console.WriteLine("State={0} sessions={1} accepted={2} seenOverlay={3} unconfirmed={4} remaining={5} elapsedMs={6} AltShiftS={7} PrtSc={8}",
+                        v.ReadInt32(0),v.ReadInt32(4),v.ReadInt32(8),v.ReadInt32(12),v.ReadInt32(16),v.ReadInt32(20),v.ReadInt32(24),
+                        (v.ReadInt32(28)&1)!=0,(v.ReadInt32(28)&2)!=0);
                 return 0;
             }
             if(arg=="--exit"){

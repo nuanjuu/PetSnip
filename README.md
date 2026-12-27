@@ -3,7 +3,7 @@
 <h1 align="center">PetSnip · 桌宠截图助手</h1>
 
 <p align="center">
-  保留 Bongo Cat 和小黑桌宠，照常用 <kbd>Win</kbd> + <kbd>Shift</kbd> + <kbd>S</kbd> 截取单个窗口。
+  保留 Bongo Cat 和小黑桌宠，用 Win + Shift + S、Alt + Shift + S 或 Print Screen 截取单个窗口。
 </p>
 <p align="center">
   <a href="https://github.com/nuanjuu/PetSnip/releases/latest/download/PetSnip.exe"><strong>下载 Windows x64 版</strong></a> ·
@@ -19,15 +19,18 @@ PetSnip 在截图时暂时收起这两款桌宠的透明窗口。截图完成或
 ## 快速开始
 
 1. 在 Windows 11 x64 上下载并运行 `PetSnip.exe`。右下角托盘出现蓝底白猫图标就准备好了，图标可能在隐藏图标区。
-2. 保持桌宠运行，按 **Win + Shift + S**，在截图工具中选择 **窗口**。
+2. 保持桌宠运行，按 **Win + Shift + S**、**Alt + Shift + S** 或单按 **Print Screen（PrtSc）**，在系统截图工具中选择 **窗口**。
 3. 将鼠标移到目标窗口上，确认只有它高亮，再单击截图。按 **Esc** 可以取消。
 
-免安装，默认不开机自启。重启后需要重新打开助手。右键托盘图标即可暂停或退出，退出助手会恢复桌宠。重复启动只会打开菜单。
+Alt + Shift + S 和单按 PrtSc 都会先收起桌宠，等约 0.3 秒再打开系统截图工具。v1.1.1 修复了部分电脑上 PrtSc 注册成功但直接触发系统截图的问题。原有的 Win + Shift + S 仍由 Windows 启动。助手不接管 Alt + PrtSc 和 Win + PrtSc。
+
+免安装，程序本身不会添加开机自启。右键托盘图标即可查看可用快捷键、暂停或退出。暂停或退出时会释放两个新快捷键并恢复桌宠。重复启动只会打开菜单。
 
 ## 如果截图不如预期
 
 | 现象 | 处理方法 |
 | --- | --- |
+| 托盘菜单显示快捷键注册失败 | 检查其他截图软件是否占用该按键，释放后在助手菜单里暂停并恢复快捷键检测，即可重新注册。 |
 | 按快捷键后仍选中整个桌面 | 双击白猫图标。助手会先收起桌宠，等约 0.3 秒再打开系统截图工具。 |
 | 想保留键盘操作，但截图工具启动得太快 | 右键白猫勾选「按住 Win + Shift 时提前收起」。先按住这两个键，等桌宠消失后再按 S。启用后，其他 Win + Shift 组合键也会让桌宠短暂消失。 |
 | 截图结束后桌宠没有回来 | 右键白猫选择「立即恢复桌宠」。若助手被强制结束，重新打开可尝试恢复。之前在小黑里选择了「躲起来」的，需要用小黑自己的快捷键叫回。 |
@@ -37,7 +40,8 @@ PetSnip 在截图时暂时收起这两款桌宠的透明窗口。截图完成或
 
 ## 工作方式与隐私
 
-- 检查 Win、Shift 和 S 的按下状态，不拦截或模拟按键，不记录输入。
+- 检查 Win、Shift 和 S 的按下状态，使用 Windows 的 RegisterHotKey 注册 Alt + Shift + S。
+- 为使桌宠在系统响应 PrtSc 之前收起，助手启用时会安装 Windows 低级键盘钩子。回调会收到键盘事件，仅接管单按 PrtSc，其他按键直接放行。暂停或退出时卸载钩子。不模拟按键，不记录输入，不修改 Windows 键盘设置。
 - 按进程名、窗口属性和屏幕覆盖范围筛选 `BongoCat.exe` 和 `xiaohei-pet.exe` 的透明窗口。恢复前检查进程和窗口标记。
 - 不读取窗口文字、截图像素或剪贴板，不联网，不写文件日志。诊断计数保存在当前会话的共享内存中。
 - 本项目是独立的 Windows 辅助程序，不包含桌宠本体或游戏资源。发布的可执行文件未做代码签名。
@@ -62,8 +66,8 @@ Get-FileHash -Algorithm SHA256 -LiteralPath .\PetSnip.exe
 
 | 诊断命令 | 用途 |
 | --- | --- |
-| `./PetCheck.exe --test` | 测试窗口筛选、屏幕坐标和恢复时机 |
+| `./PetCheck.exe --test` | 测试快捷键匹配、窗口筛选、屏幕坐标和恢复时机 |
 | `./PetCheck.exe --list` | 查看符合条件的桌宠窗口与截图界面状态 |
-| `./PetCheck.exe --status` | 查看运行中的助手计数。State 为 0 表示就绪，1 表示正在避让，2 表示暂停 |
+| `./PetCheck.exe --status` | 查看运行计数、AltShiftS 注册状态和 PrtSc 钩子启用状态。State 为 0 表示就绪，1 表示正在避让，2 表示暂停 |
 | `./PetCheck.exe --probe` | 在助手未运行时，实际短暂收起桌宠并验证恢复 |
 | `./PetCheck.exe --exit` | 请求当前会话的助手恢复桌宠并退出 |
